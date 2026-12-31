@@ -1,9 +1,7 @@
 package com.orbit.chatbot.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -23,13 +21,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orbit.chatbot.ChatViewModel
 import com.orbit.chatbot.data.ChatMessage
 import com.orbit.chatbot.data.QUICK_PROMPTS
 import com.orbit.chatbot.ui.components.MarkdownText
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -40,11 +38,11 @@ fun ChatScreen(
     val messages by viewModel.messages.collectAsState()
     val isGenerating by viewModel.isGenerating.collectAsState()
     val listState = rememberLazyListState()
-    val coroutineScope = rememberCoroutineScope()
     var inputText by remember { mutableStateOf("") }
 
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
+        val showingWelcome = messages.size == 1 && messages.firstOrNull()?.role == "model"
+        if (messages.isNotEmpty() && !showingWelcome) {
             listState.animateScrollToItem(messages.size - 1)
         }
     }
@@ -62,9 +60,9 @@ fun ChatScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            "Orbit AI Workspace",
+                            text = "Orbit",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
+                            fontSize = 20.sp,
                             color = Color.White
                         )
                     }
@@ -73,7 +71,7 @@ fun ChatScreen(
                     IconButton(onClick = { viewModel.clearChat() }) {
                         Icon(
                             imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "Clear Chat",
+                            contentDescription = "Start a new chat",
                             tint = Color(0xFF94A3B8)
                         )
                     }
@@ -91,38 +89,48 @@ fun ChatScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Message List
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(messages, key = { it.id }) { message ->
-                    ChatMessageItem(message = message)
+            val showWelcome = messages.size == 1 &&
+                messages.first().role == "model" &&
+                !isGenerating
+
+            if (showWelcome) {
+                WelcomeContent(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(messages, key = { it.id }) { message ->
+                        ChatMessageItem(message = message)
+                    }
                 }
             }
 
-            // Quick Prompt Chips (when not generating)
             if (!isGenerating) {
                 LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(QUICK_PROMPTS) { prompt ->
                         QuickPromptChip(text = prompt) {
-                            inputText = prompt
-                            viewModel.sendMessage(prompt)
+                            if (!isGenerating) {
+                                viewModel.sendMessage(prompt)
+                            }
                         }
                     }
                 }
             }
 
-            // Input Bar
             Surface(
                 color = Color(0xFF111625),
                 shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
@@ -138,7 +146,11 @@ fun ChatScreen(
                         value = inputText,
                         onValueChange = { inputText = it },
                         placeholder = {
-                            Text("Ask Orbit AI anything…", color = Color(0xFF64748B), fontSize = 14.sp)
+                            Text(
+                                text = "How can I help you today?",
+                                color = Color(0xFF64748B),
+                                fontSize = 14.sp
+                            )
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -196,6 +208,59 @@ fun ChatScreen(
 }
 
 @Composable
+private fun WelcomeContent(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.padding(horizontal = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(76.dp)
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(Color(0xFF00D2FF), Color(0xFF818CF8)))),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = Color(0xFF0A0D14),
+                modifier = Modifier.size(38.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Text(
+            text = "Hi, I'm Orbit!",
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = 26.sp,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = "I'm here to help with everyday things — writing messages, planning your day, explaining ideas, or just chatting.",
+            color = Color(0xFFCBD5E1),
+            fontSize = 15.sp,
+            lineHeight = 22.sp,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Text(
+            text = "Pick a suggestion below or type anything.",
+            color = Color(0xFF64748B),
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
 fun ChatMessageItem(message: ChatMessage) {
     val isUser = message.role == "user"
 
@@ -213,8 +278,8 @@ fun ChatMessageItem(message: ChatMessage) {
             ) {
                 Icon(
                     imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = "AI",
-                    tint = Color.Black,
+                    contentDescription = "Orbit",
+                    tint = Color(0xFF0A0D14),
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -244,31 +309,6 @@ fun ChatMessageItem(message: ChatMessage) {
                 text = message.text,
                 color = Color.White
             )
-
-            // Metadata footer
-            if (!isUser && (message.latencyMs != null || message.model != null)) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    message.model?.let {
-                        Text(
-                            text = it,
-                            fontSize = 10.sp,
-                            color = Color(0xFF00D2FF),
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    message.latencyMs?.let {
-                        Text(
-                            text = "• ${it}ms",
-                            fontSize = 10.sp,
-                            color = Color(0xFF94A3B8)
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -277,19 +317,19 @@ fun ChatMessageItem(message: ChatMessage) {
 fun QuickPromptChip(text: String, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0xFF1E2638),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF334155)),
-        modifier = Modifier.height(34.dp)
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xFF1A2335),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2D3A55)),
+        modifier = Modifier.height(38.dp)
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = text,
-                color = Color(0xFFCBD5E1),
-                fontSize = 12.sp,
+                color = Color(0xFFE2E8F0),
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Medium
             )
         }

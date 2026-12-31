@@ -63,14 +63,26 @@ class RAGService:
                 continue
         raise last_err or ValueError("Failed to generate embeddings across all worker keys.")
 
+    def _make_byok_client(self, api_key: str | None):
+        key = (api_key or "").strip()
+        if not key:
+            return None
+        return genai.Client(api_key=key)
+
     async def deep_technical_audit(
-        self, document_text: str, criteria: str = "technical accuracy, architecture, risks"
+        self,
+        document_text: str,
+        criteria: str = "technical accuracy, architecture, risks",
+        api_key: str | None = None,
     ) -> str:
         """
         Runs a heavy, deep-reasoning audit on a document chunk or codebase using Worker Key.
         Uses GEMINI_WORKER_KEY quota so heavy auditing tokens don't throttle the main chat.
+        A per-request BYOK key takes precedence when supplied.
         """
-        if not self.worker_clients:
+        byok = self._make_byok_client(api_key)
+        clients = [byok] if byok else list(self.worker_clients)
+        if not clients:
             raise ValueError("No worker Gemini API key configured for technical audit.")
 
         prompt = (
@@ -80,17 +92,24 @@ class RAGService:
             f"Deliver an expert, structured assessment with findings, security/architecture critique, ATS scoring, and prioritized fixes."
         )
 
-        for i, c in enumerate(self.worker_clients):
-            try:
-                res = await c.aio.models.generate_content(
-                    model=self.worker_audit_model,
-                    contents=prompt,
-                )
-                if res.text:
-                    return res.text.strip()
-            except Exception as e:
-                logger.warning("Worker key #%d audit failed (%s), trying failover...", i + 1, e)
-                continue
+        try:
+            for i, c in enumerate(clients):
+                try:
+                    res = await c.aio.models.generate_content(
+                        model=self.worker_audit_model,
+                        contents=prompt,
+                    )
+                    if res.text:
+                        return res.text.strip()
+                except Exception as e:
+                    logger.warning("Worker key #%d audit failed (%s), trying failover...", i + 1, e)
+                    continue
+        finally:
+            if byok is not None:
+                try:
+                    byok.close()
+                except Exception:
+                    pass
         raise ValueError("Deep technical audit failed across all worker keys.")
 
     def _init_collection(self) -> None:
@@ -466,7 +485,10 @@ class RAGService:
             return False
 
     async def summarize_document(
-        self, filename: str, conversation_id: str | None = None
+        self,
+        filename: str,
+        conversation_id: str | None = None,
+        api_key: str | None = None,
     ) -> str:
         """
         Generates an executive summary and key takeaways of an uploaded document
@@ -509,25 +531,42 @@ class RAGService:
             f"3. **Actionable Highlights or Notable Data**: Any dates, metrics, specifications, or conclusions."
         )
 
-        if self.worker_clients:
-            for c in self.worker_clients:
-                try:
-                    res = await c.aio.models.generate_content(
-                        model=self.worker_audit_model,
-                        contents=prompt,
-                    )
-                    if res.text:
-                        return res.text.strip()
-                except Exception as e:
-                    logger.warning("Worker key summarization failed (%s), trying next...", e)
-                    continue
+        byok = self._make_byok_client(api_key)
+        try:
+            if byok is not None:
+                res = await byok.aio.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=prompt,
+                )
+                if res.text:
+                    return res.text.strip()
+                raise RuntimeError("BYOK summarization returned an empty response.")
 
-        if self.client:
-            res = await self.client.aio.models.generate_content(
-                model=self.settings.gemini_model,
-                contents=prompt,
-            )
-            if res.text:
-                return res.text.strip()
+            if self.worker_clients:
+                for c in self.worker_clients:
+                    try:
+                        res = await c.aio.models.generate_content(
+                            model=self.worker_audit_model,
+                            contents=prompt,
+                        )
+                        if res.text:
+                            return res.text.strip()
+                    except Exception as e:
+                        logger.warning("Worker key summarization failed (%s), trying next...", e)
+                        continue
+
+            if self.client:
+                res = await self.client.aio.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=prompt,
+                )
+                if res.text:
+                    return res.text.strip()
+        finally:
+            if byok is not None:
+                try:
+                    byok.close()
+                except Exception:
+                    pass
 
         raise RuntimeError("Failed to summarize document across available API keys.")

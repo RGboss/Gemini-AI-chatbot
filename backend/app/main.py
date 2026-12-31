@@ -20,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import Settings
 from .database import DatabaseError, IntegrityError, connect, initialize, is_postgres_target
+from .encryption import decrypt_field, decrypt_message, encrypt_field, encrypt_message
 from .gemini import GeminiService, ReplyGenerator
 from .rag import RAGService
 
@@ -35,6 +36,32 @@ def now() -> str:
 
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def byok_api_key(request: Request) -> str | None:
+    key = (request.headers.get("X-Gemini-Api-Key") or "").strip()
+    return key or None
+
+
+def ai_key_kwargs(request: Request) -> dict[str, str]:
+    key = byok_api_key(request)
+    return {"api_key": key} if key else {}
+
+
+def decrypt_conversation_row(row: dict[str, Any], user_id: int) -> dict[str, Any]:
+    data = dict(row)
+    data["title"] = decrypt_field(data.get("title", ""), user_id, "conversation:title")
+    if data.get("system_prompt"):
+        data["system_prompt"] = decrypt_field(
+            data.get("system_prompt"), user_id, "conversation:system_prompt"
+        )
+    return data
+
+
+def decrypt_message_row(row: dict[str, Any], user_id: int) -> dict[str, Any]:
+    data = dict(row)
+    data["content"] = decrypt_message(data.get("content", ""), user_id)
+    return data
 
 
 class Credentials(BaseModel):
@@ -193,7 +220,7 @@ def create_app(
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
-        return dict(row)
+        return decrypt_conversation_row(dict(row), user_id)
 
     class AuditRequest(BaseModel):
         document_text: str = Field(min_length=1, max_length=50000)
@@ -223,10 +250,12 @@ def create_app(
         }
 
     @app.post("/api/audit")
-    async def run_audit(req: AuditRequest, user: AuthUser):
+    async def run_audit(req: AuditRequest, user: AuthUser, request: Request):
         """Dedicated Worker Key heavy auditing endpoint (Project B quota)."""
         try:
-            analysis = await rag.deep_technical_audit(req.document_text, req.criteria)
+            analysis = await rag.deep_technical_audit(
+                req.document_text, req.criteria, **ai_key_kwargs(request)
+            )
             return {"status": "success", "analysis": analysis}
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
@@ -346,7 +375,7 @@ def create_app(
                 "SELECT * FROM conversations WHERE user_id = ? ORDER BY is_pinned DESC, updated_at DESC, id",
                 (user.id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [decrypt_conversation_row(dict(row), user.id) for row in rows]
 
     @app.post("/api/conversations", response_model=Conversation, status_code=201)
     def create_conversation(user: AuthUser):
@@ -356,7 +385,14 @@ def create_app(
             db.execute(
                 """INSERT INTO conversations(id, user_id, title, created_at, updated_at, system_prompt, is_pinned)
                    VALUES (?, ?, ?, ?, ?, ?, 0)""",
-                (conversation_id, user.id, "New session", timestamp, timestamp, ""),
+                (
+                    conversation_id,
+                    user.id,
+                    encrypt_field("New session", user.id, "conversation:title"),
+                    timestamp,
+                    timestamp,
+                    "",
+                ),
             )
             return owned_conversation(db, conversation_id, user.id)
 
@@ -373,7 +409,13 @@ def create_app(
             params = []
             if payload.title is not None:
                 updates.append("title = ?")
-                params.append(payload.title.strip() or "Untitled session")
+                params.append(
+                    encrypt_field(
+                        payload.title.strip() or "Untitled session",
+                        user.id,
+                        "conversation:title",
+                    )
+                )
             if payload.is_pinned is not None:
                 updates.append("is_pinned = ?")
                 params.append(1 if payload.is_pinned else 0)
@@ -395,15 +437,25 @@ def create_app(
             owned_conversation(db, conversation_id, user.id)
             db.execute(
                 "UPDATE conversations SET system_prompt = ?, updated_at = ? WHERE id = ?",
-                (payload.system_prompt.strip(), now(), conversation_id),
+                (
+                    encrypt_field(
+                        payload.system_prompt.strip() or None,
+                        user.id,
+                        "conversation:system_prompt",
+                    ),
+                    now(),
+                    conversation_id,
+                ),
             )
             return owned_conversation(db, conversation_id, user.id)
 
     @app.post("/api/prompt/optimize")
-    async def optimize_prompt_endpoint(payload: OptimizePromptRequest, user: AuthUser):
+    async def optimize_prompt_endpoint(
+        payload: OptimizePromptRequest, user: AuthUser, request: Request
+    ):
         """Enhances a user query into a crystal-clear, structured prompt."""
         if hasattr(ai, "optimize_prompt"):
-            enhanced = await ai.optimize_prompt(payload.prompt)
+            enhanced = await ai.optimize_prompt(payload.prompt, **ai_key_kwargs(request))
         else:
             enhanced = f"Provide a detailed, step-by-step breakdown and practical code examples for: {payload.prompt}"
         return {"original": payload.prompt, "optimized": enhanced}
@@ -416,7 +468,10 @@ def create_app(
                 "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id",
                 (conversation_id,),
             ).fetchall()
-        return {**conversation, "messages": [dict(row) for row in rows]}
+        return {
+            **conversation,
+            "messages": [decrypt_message_row(dict(row), user.id) for row in rows],
+        }
 
     @app.delete("/api/conversations/{conversation_id}", status_code=204)
     async def delete_conversation(conversation_id: str, user: AuthUser):
@@ -454,18 +509,39 @@ def create_app(
             db.execute(
                 """INSERT INTO conversations(id, user_id, title, created_at, updated_at, system_prompt)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (new_id, user.id, clean_title, timestamp, timestamp, source_conv.get("system_prompt", "")),
+                (
+                    new_id,
+                    user.id,
+                    encrypt_field(clean_title, user.id, "conversation:title"),
+                    timestamp,
+                    timestamp,
+                    encrypt_field(
+                        source_conv.get("system_prompt", "") or None,
+                        user.id,
+                        "conversation:system_prompt",
+                    ),
+                ),
             )
 
             inserted = []
             for r in rows:
                 c_toks = r["cached_tokens"] if "cached_tokens" in r.keys() else 0
+                plain_content = decrypt_message(r["content"], user.id)
                 cursor = db.execute(
                     """INSERT INTO messages(conversation_id, role, content, created_at, prompt_tokens, completion_tokens, total_tokens, cached_tokens)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (new_id, r["role"], r["content"], r["created_at"], r["prompt_tokens"], r["completion_tokens"], r["total_tokens"], c_toks),
+                    (
+                        new_id,
+                        r["role"],
+                        encrypt_message(plain_content, user.id),
+                        r["created_at"],
+                        r["prompt_tokens"],
+                        r["completion_tokens"],
+                        r["total_tokens"],
+                        c_toks,
+                    ),
                 )
-                inserted.append({"id": cursor.lastrowid, **dict(r)})
+                inserted.append({"id": cursor.lastrowid, **{**dict(r), "content": plain_content}})
 
             # Clone document cache if documents exist
             docs = rag.list_documents(conversation_id=conversation_id)
@@ -492,7 +568,7 @@ def create_app(
                 (conversation_id,),
             ).fetchall()
 
-        messages_list = [dict(row) for row in rows]
+        messages_list = [decrypt_message_row(dict(row), user.id) for row in rows]
         clean_title = re.sub(r"[^\w\s-]", "", conversation["title"]).strip() or "conversation"
         file_slug = "_".join(clean_title.split())[:32]
 
@@ -519,7 +595,9 @@ def create_app(
         )
 
     @app.post("/api/conversations/{conversation_id}/compact", response_model=ConversationDetail)
-    async def compact_conversation(conversation_id: str, user: AuthUser):
+    async def compact_conversation(
+        conversation_id: str, user: AuthUser, request: Request
+    ):
         """
         Token Efficiency Compactor:
         Compresses long historical turns into a dense memory anchor,
@@ -533,24 +611,37 @@ def create_app(
             ).fetchall()
 
             if len(rows) < 4:
-                return {**conv, "messages": [dict(r) for r in rows]}
+                return {
+                    **conv,
+                    "messages": [decrypt_message_row(dict(r), user.id) for r in rows],
+                }
 
-            first_msg = rows[0]
-            tail_msgs = rows[-2:]
-            middle_msgs = rows[1:-2]
+            decoded_rows = [decrypt_message_row(dict(r), user.id) for r in rows]
+            tail_msgs = decoded_rows[-2:]
+            middle_msgs = decoded_rows[1:-2]
 
-            middle_dicts = [{"role": r["role"], "content": r["content"]} for r in middle_msgs]
-            summary = await ai.compact_history(middle_dicts)
+            middle_dicts = [
+                {"role": r["role"], "content": r["content"]} for r in middle_msgs
+            ]
+            summary = await ai.compact_history(middle_dicts, **ai_key_kwargs(request))
 
             middle_ids = [r["id"] for r in middle_msgs]
             placeholders = ",".join("?" for _ in middle_ids)
             db.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", middle_ids)
 
             est_tokens = max(round(len(summary) / 4), 1)
+            compacted_content = f"🧠 [Compacted Prior Context]:\n{summary}"
             db.execute(
                 """INSERT INTO messages(conversation_id, role, content, created_at, prompt_tokens, completion_tokens, total_tokens, cached_tokens)
                    VALUES (?, 'assistant', ?, ?, ?, ?, ?, 0)""",
-                (conversation_id, f"🧠 [Compacted Prior Context]:\n{summary}", now(), est_tokens, 0, est_tokens),
+                (
+                    conversation_id,
+                    encrypt_message(compacted_content, user.id),
+                    now(),
+                    est_tokens,
+                    0,
+                    est_tokens,
+                ),
             )
 
             updated_rows = db.execute(
@@ -559,10 +650,15 @@ def create_app(
             ).fetchall()
 
             db.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now(), conversation_id))
-            return {**conv, "messages": [dict(r) for r in updated_rows]}
+            return {
+                **conv,
+                "messages": [decrypt_message_row(dict(r), user.id) for r in updated_rows],
+            }
 
     @app.post("/api/conversations/{conversation_id}/autotitle")
-    async def autotitle_conversation(conversation_id: str, user: AuthUser):
+    async def autotitle_conversation(
+        conversation_id: str, user: AuthUser, request: Request
+    ):
         """Generates an intelligent concise topic title using LLM."""
         with connect(config.db_target) as db:
             conversation = owned_conversation(db, conversation_id, user.id)
@@ -572,22 +668,31 @@ def create_app(
             ).fetchall()
         if not rows:
             return {"conversation_id": conversation_id, "title": conversation["title"]}
-        user_msg = next((r["content"] for r in rows if r["role"] == "user"), "")
-        assistant_msg = next((r["content"] for r in rows if r["role"] == "assistant"), "")
+        decoded = [decrypt_message_row(dict(r), user.id) for r in rows]
+        user_msg = next((r["content"] for r in decoded if r["role"] == "user"), "")
+        assistant_msg = next((r["content"] for r in decoded if r["role"] == "assistant"), "")
         if hasattr(ai, "generate_title"):
-            new_title = await ai.generate_title(user_msg, assistant_msg)
+            new_title = await ai.generate_title(
+                user_msg, assistant_msg, **ai_key_kwargs(request)
+            )
         else:
             new_title = " ".join(user_msg.split())[:35] or "Conversation"
 
         with connect(config.db_target) as db:
             db.execute(
                 "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
-                (new_title, now(), conversation_id),
+                (
+                    encrypt_field(new_title, user.id, "conversation:title"),
+                    now(),
+                    conversation_id,
+                ),
             )
         return {"conversation_id": conversation_id, "title": new_title}
 
     @app.get("/api/conversations/{conversation_id}/suggestions")
-    async def get_conversation_suggestions(conversation_id: str, user: AuthUser):
+    async def get_conversation_suggestions(
+        conversation_id: str, user: AuthUser, request: Request
+    ):
         """Generates 3 contextual follow-up query suggestions based on conversation history."""
         with connect(config.db_target) as db:
             owned_conversation(db, conversation_id, user.id)
@@ -603,12 +708,14 @@ def create_app(
                     "Can you summarize an uploaded technical document?",
                 ]
             }
-        reversed_rows = list(reversed(rows))
-        last_reply = next((r["content"] for r in rows if r["role"] == "assistant"), "")
+        decoded_rows = [decrypt_message_row(dict(r), user.id) for r in rows]
+        reversed_rows = list(reversed(decoded_rows))
+        last_reply = next((r["content"] for r in decoded_rows if r["role"] == "assistant"), "")
         if hasattr(ai, "generate_followup_suggestions"):
             suggestions = await ai.generate_followup_suggestions(
-                [dict(r) for r in reversed_rows],
+                reversed_rows,
                 last_reply,
+                **ai_key_kwargs(request),
             )
         else:
             suggestions = [
@@ -715,7 +822,9 @@ def create_app(
         return {"status": "deleted", "filename": filename}
 
     @app.post("/api/conversations/{conversation_id}/documents/{filename}/summarize")
-    async def summarize_conversation_document(conversation_id: str, filename: str, user: AuthUser):
+    async def summarize_conversation_document(
+        conversation_id: str, filename: str, user: AuthUser, request: Request
+    ):
         """Generates an executive summary of the document using Worker models."""
         with connect(config.db_target) as db:
             owned_conversation(db, conversation_id, user.id)
@@ -723,6 +832,7 @@ def create_app(
             summary = await rag.summarize_document(
                 filename=filename,
                 conversation_id=conversation_id,
+                **ai_key_kwargs(request),
             )
             return {"status": "success", "filename": filename, "summary": summary}
         except ValueError as exc:
@@ -733,7 +843,7 @@ def create_app(
 
     @app.post("/chat")
     @app.post("/api/chat")
-    async def direct_rag_chat(chat_req: ChatRequest):
+    async def direct_rag_chat(chat_req: ChatRequest, request: Request):
         """Phase 3 Direct RAG Endpoint."""
         search_results = await rag.search_relevant_chunks(chat_req.message, limit=4)
         if not search_results:
@@ -754,7 +864,9 @@ def create_app(
             f"CONTEXT:\n{context}\n\n"
             f"USER MESSAGE: {chat_req.message}\n"
         )
-        reply = await ai.reply([{"role": "user", "content": system_prompt}])
+        reply = await ai.reply(
+            [{"role": "user", "content": system_prompt}], **ai_key_kwargs(request)
+        )
         confidence_meta = rag.calculate_retrieval_confidence(search_results)
         return {
             "reply": reply,
@@ -764,7 +876,13 @@ def create_app(
 
     # --- Messaging Endpoint (with Hybrid RAG & Memory Expansion) ---
     @app.post("/api/conversations/{conversation_id}/messages", response_model=SendResult)
-    async def send_message(conversation_id: str, payload: SendMessage, user: AuthUser):
+    async def send_message(
+        conversation_id: str,
+        payload: SendMessage,
+        user: AuthUser,
+        request: Request,
+    ):
+        key_kwargs = ai_key_kwargs(request)
         with connect(config.db_target) as db:
             active_conv = owned_conversation(db, conversation_id, user.id)
             rows = db.execute(
@@ -782,7 +900,7 @@ def create_app(
             # Token-optimized Context Window: budget ~24,000 characters (~6,000 tokens)
             # Preserves original intent anchor turn while sliding recent context
             MAX_CONTEXT_BUDGET = 24_000
-            history = [dict(row) for row in rows]
+            history = [decrypt_message_row(dict(row), user.id) for row in rows]
             if history and sum(len(item["content"]) for item in history) > MAX_CONTEXT_BUDGET:
                 anchor = history[:2] if len(history) >= 4 else []
                 moving = history[2:] if len(history) >= 4 else history
@@ -812,7 +930,9 @@ def create_app(
             cached_content = None
             if hasattr(ai, "get_or_create_context_cache") and context:
                 try:
-                    cached_content = await ai.get_or_create_context_cache(conversation_id, context)
+                    cached_content = await ai.get_or_create_context_cache(
+                        conversation_id, context, **key_kwargs
+                    )
                 except Exception as exc:
                     logger.debug("Cache retrieval bypassed (%s)", exc)
 
@@ -821,6 +941,7 @@ def create_app(
                 context=context,
                 model=payload.model,
                 cached_content=cached_content,
+                **key_kwargs,
             )
 
             usage = getattr(ai, "last_usage", None) or {
@@ -842,7 +963,9 @@ def create_app(
                 ).fetchone()
                 if not has_messages and hasattr(ai, "generate_title"):
                     try:
-                        title = await ai.generate_title(payload.content, reply)
+                        title = await ai.generate_title(
+                            payload.content, reply, **key_kwargs
+                        )
                     except Exception:
                         title = " ".join(payload.content.split())[:60]
                 else:
@@ -856,14 +979,27 @@ def create_app(
                     cursor = db.execute(
                         """INSERT INTO messages(conversation_id, role, content, created_at, prompt_tokens, completion_tokens, total_tokens, cached_tokens)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (conversation_id, role, content, timestamp, p_val, c_val, t_val, c_cached),
+                        (
+                            conversation_id,
+                            role,
+                            encrypt_message(content, user.id),
+                            timestamp,
+                            p_val,
+                            c_val,
+                            t_val,
+                            c_cached,
+                        ),
                     )
                     inserted.append(
                         {"id": cursor.lastrowid, "role": role, "content": content, "created_at": timestamp}
                     )
                 db.execute(
                     "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
-                    (title, timestamp, conversation_id),
+                    (
+                        encrypt_field(title, user.id, "conversation:title"),
+                        timestamp,
+                        conversation_id,
+                    ),
                 )
                 conversation = owned_conversation(db, conversation_id, user.id)
             return {"conversation": conversation, "messages": inserted}
@@ -872,8 +1008,14 @@ def create_app(
 
     # --- Streaming SSE Endpoint ---
     @app.post("/api/conversations/{conversation_id}/messages/stream")
-    async def send_message_stream(conversation_id: str, payload: SendMessage, user: AuthUser):
+    async def send_message_stream(
+        conversation_id: str,
+        payload: SendMessage,
+        user: AuthUser,
+        request: Request,
+    ):
         """Streams assistant reply tokens via Server-Sent Events (SSE)."""
+        key_kwargs = ai_key_kwargs(request)
         with connect(config.db_target) as db:
             active_conv = owned_conversation(db, conversation_id, user.id)
             rows = db.execute(
@@ -889,7 +1031,7 @@ def create_app(
 
         # Token-optimized context sliding window
         MAX_CONTEXT_BUDGET = 24_000
-        history = [dict(row) for row in rows]
+        history = [decrypt_message_row(dict(row), user.id) for row in rows]
         if history and sum(len(item["content"]) for item in history) > MAX_CONTEXT_BUDGET:
             anchor = history[:2] if len(history) >= 4 else []
             moving = history[2:] if len(history) >= 4 else history
@@ -925,7 +1067,9 @@ def create_app(
         cached_content = None
         if hasattr(ai, "get_or_create_context_cache") and context:
             try:
-                cached_content = await ai.get_or_create_context_cache(conversation_id, context)
+                cached_content = await ai.get_or_create_context_cache(
+                    conversation_id, context, **key_kwargs
+                )
             except Exception as exc:
                 logger.debug("Cache retrieval bypassed (%s)", exc)
 
@@ -943,6 +1087,7 @@ def create_app(
                         context=context,
                         model=payload.model,
                         cached_content=cached_content,
+                        **key_kwargs,
                     ):
                         full_reply_parts.append(token)
                         yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
@@ -952,6 +1097,7 @@ def create_app(
                         context=context,
                         model=payload.model,
                         cached_content=cached_content,
+                        **key_kwargs,
                     )
                     full_reply_parts.append(reply)
                     yield f"data: {json.dumps({'type': 'token', 'token': reply})}\n\n"
@@ -972,6 +1118,7 @@ def create_app(
                         suggestions = await ai.generate_followup_suggestions(
                             [*history, {"role": "user", "content": payload.content}],
                             final_reply,
+                            **key_kwargs,
                         )
                     except Exception as exc:
                         logger.warning("Follow-up generation error: %s", exc)
@@ -991,7 +1138,9 @@ def create_app(
                     ).fetchone()
                     if not has_messages and hasattr(ai, "generate_title"):
                         try:
-                            title = await ai.generate_title(payload.content, final_reply)
+                            title = await ai.generate_title(
+                                payload.content, final_reply, **key_kwargs
+                            )
                         except Exception:
                             title = " ".join(payload.content.split())[:60]
                     else:
@@ -1005,14 +1154,27 @@ def create_app(
                         cursor = db.execute(
                             """INSERT INTO messages(conversation_id, role, content, created_at, prompt_tokens, completion_tokens, total_tokens, cached_tokens)
                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (conversation_id, role, content, timestamp, p_val, c_val, t_val, c_cached),
+                            (
+                                conversation_id,
+                                role,
+                                encrypt_message(content, user.id),
+                                timestamp,
+                                p_val,
+                                c_val,
+                                t_val,
+                                c_cached,
+                            ),
                         )
                         inserted.append(
                             {"id": cursor.lastrowid, "role": role, "content": content, "created_at": timestamp}
                         )
                     db.execute(
                         "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
-                        (title, timestamp, conversation_id),
+                        (
+                            encrypt_field(title, user.id, "conversation:title"),
+                            timestamp,
+                            conversation_id,
+                        ),
                     )
                     updated_conversation = owned_conversation(db, conversation_id, user.id)
 

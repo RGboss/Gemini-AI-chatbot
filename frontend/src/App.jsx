@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
-import { api } from './api.js';
+import { api, byokHeaders, getAiSettings, saveAiSettings } from './api.js';
 
 mermaid.initialize({
   startOnLoad: false,
@@ -201,6 +201,12 @@ function Icon({ name, size = 20 }) {
       <>
         <path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3z" />
         <path d="M5 3v4M3 5h4" />
+      </>
+    ),
+    settings: (
+      <>
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
       </>
     ),
   };
@@ -678,6 +684,12 @@ function Chat({ user, onSignOut }) {
   const [speakingId, setSpeakingId] = useState(null);
   const recognitionRef = useRef(null);
 
+  // Settings / BYOK states
+  const [showSettings, setShowSettings] = useState(false);
+  const [aiSettings, setAiSettings] = useState(() => getAiSettings());
+  const [settingsDraft, setSettingsDraft] = useState(() => getAiSettings());
+  const [settingsSaved, setSettingsSaved] = useState(false);
+
   const bottomRef = useRef(null);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
@@ -685,6 +697,24 @@ function Chat({ user, onSignOut }) {
   const operationRef = useRef(false);
 
   const [optimizing, setOptimizing] = useState(false);
+
+  function openSettings() {
+    const current = getAiSettings();
+    setSettingsDraft(current);
+    setSettingsSaved(false);
+    setShowSettings(true);
+  }
+
+  function handleSaveSettings() {
+    const next = {
+      provider: settingsDraft.provider === 'byok' ? 'byok' : 'default',
+      apiKey: (settingsDraft.apiKey || '').trim(),
+    };
+    saveAiSettings(next);
+    setAiSettings(next);
+    setSettingsSaved(true);
+    setTimeout(() => setSettingsSaved(false), 2000);
+  }
 
   async function handleOptimizePrompt() {
     if (!draft.trim() || optimizing) return;
@@ -1037,7 +1067,7 @@ function Chat({ user, onSignOut }) {
       const response = await fetch(`/api/conversations/${id}/messages/stream`, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...byokHeaders() },
         body: JSON.stringify({ content, model: selectedModel }),
       });
 
@@ -1454,6 +1484,16 @@ function Chat({ user, onSignOut }) {
             </div>
 
             <div className="header-right">
+              <button
+                type="button"
+                className={`header-action-button ${aiSettings.provider === 'byok' && aiSettings.apiKey ? 'active' : ''}`}
+                onClick={openSettings}
+                title="AI Provider Settings"
+                aria-label="AI Provider Settings"
+              >
+                <Icon name="settings" size={14} />
+                <span>{aiSettings.provider === 'byok' && aiSettings.apiKey ? 'BYOK Key' : 'Settings'}</span>
+              </button>
               {messages.length > 0 && (
                 <div style={{ display: 'inline-flex', gap: '4px' }}>
                   {messages.length >= 4 && (
@@ -1851,6 +1891,82 @@ function Chat({ user, onSignOut }) {
             onSummarize={handleSummarizeDocument}
             onDelete={handleDeleteDocument}
           />
+        )}
+
+        {showSettings && (
+          <div className="analytics-backdrop" onClick={() => setShowSettings(false)}>
+            <div className="analytics-modal settings-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="analytics-header">
+                <div className="analytics-title">
+                  <Icon name="settings" size={18} />
+                  <span>AI Provider Settings</span>
+                </div>
+                <button
+                  className="icon-button"
+                  onClick={() => setShowSettings(false)}
+                  aria-label="Close settings"
+                >
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+
+              <div className="settings-body">
+                <p className="settings-description">
+                  Choose which Gemini credentials Orbit uses for chat, prompt optimization, and summaries.
+                </p>
+
+                <label className={`settings-option ${settingsDraft.provider === 'default' ? 'selected' : ''}`}>
+                  <input
+                    type="radio"
+                    name="ai-provider"
+                    value="default"
+                    checked={settingsDraft.provider === 'default'}
+                    onChange={() => setSettingsDraft((prev) => ({ ...prev, provider: 'default' }))}
+                  />
+                  <span>
+                    <strong>Google Cloud AI (Default)</strong>
+                    <small>Use the server-configured Orbit Gemini key pool with automatic failover.</small>
+                  </span>
+                </label>
+
+                <label className={`settings-option ${settingsDraft.provider === 'byok' ? 'selected' : ''}`}>
+                  <input
+                    type="radio"
+                    name="ai-provider"
+                    value="byok"
+                    checked={settingsDraft.provider === 'byok'}
+                    onChange={() => setSettingsDraft((prev) => ({ ...prev, provider: 'byok' }))}
+                  />
+                  <span>
+                    <strong>My Gemini API Key</strong>
+                    <small>Use your own Google AI Studio key via the X-Gemini-Api-Key header.</small>
+                  </span>
+                </label>
+
+                {settingsDraft.provider === 'byok' && (
+                  <div className="settings-key-field">
+                    <label htmlFor="byok-api-key">Gemini API Key</label>
+                    <input
+                      id="byok-api-key"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="AIza..."
+                      value={settingsDraft.apiKey}
+                      onChange={(e) => setSettingsDraft((prev) => ({ ...prev, apiKey: e.target.value }))}
+                    />
+                    <small>Stored only in this browser&apos;s localStorage and sent directly to your Orbit backend.</small>
+                  </div>
+                )}
+              </div>
+
+              <div className="settings-footer">
+                <span className="settings-saved-note">{settingsSaved ? 'Settings saved' : ''}</span>
+                <button type="button" className="primary settings-save-btn" onClick={handleSaveSettings}>
+                  Save Settings
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {showAnalytics && (

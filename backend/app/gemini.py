@@ -52,7 +52,9 @@ class GeminiService:
             "cached_tokens": 0,
         }
 
-    async def get_or_create_context_cache(self, conversation_id: str, context: str) -> str | None:
+    async def get_or_create_context_cache(
+        self, conversation_id: str, context: str, api_key: str | None = None
+    ) -> str | None:
         """
         Gemini Context Caching:
         For long context or large documents (>8,000 chars / ~2,048 tokens), creates or reuses
@@ -60,14 +62,18 @@ class GeminiService:
         """
         if not context or len(context) < 8000:
             return None
-        client = self.active_clients[0] if self.active_clients else None
+        candidates, temp_client = self._resolve_clients(api_key)
+        client = candidates[0] if candidates else None
         if not client or not hasattr(client, "aio") or not hasattr(client.aio, "caches"):
+            await self._close_temp_client(temp_client)
             return None
 
         content_hash = hashlib.sha256(context.encode("utf-8")).hexdigest()
-        existing = self.context_caches.get(conversation_id)
+        cache_key = conversation_id if not api_key else f"{conversation_id}:byok"
+        existing = self.context_caches.get(cache_key)
         if existing and existing.get("hash") == content_hash:
             if time.time() - existing.get("created_at", 0) < 3300:
+                await self._close_temp_client(temp_client)
                 return existing["name"]
 
         try:
@@ -80,7 +86,7 @@ class GeminiService:
             )
             cache_name = getattr(cache, "name", None)
             if cache_name:
-                self.context_caches[conversation_id] = {
+                self.context_caches[cache_key] = {
                     "name": cache_name,
                     "hash": content_hash,
                     "created_at": time.time(),
@@ -89,6 +95,8 @@ class GeminiService:
                 return cache_name
         except Exception as exc:
             logger.debug("Context cache creation bypassed (%s)", exc)
+        finally:
+            await self._close_temp_client(temp_client)
         return None
 
     @property
@@ -97,6 +105,36 @@ class GeminiService:
         if self.client and (not self.clients or self.client is not self.clients[0]):
             return [self.client]
         return self.clients
+
+    def _resolve_clients(self, api_key: str | None = None) -> tuple[list[Any], Any | None]:
+        """Returns client list for the request.
+
+        When a user-supplied BYOK key is present it is used exclusively so that
+        the caller's quota/credentials are honored; otherwise the server's
+        configured key pool (with automatic failover) is used.
+        """
+        key = (api_key or "").strip()
+        if key:
+            client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(timeout=15_000),
+            )
+            return [client], client
+        return self.active_clients, None
+
+    async def _close_temp_client(self, client: Any | None) -> None:
+        if client is None:
+            return
+        try:
+            if hasattr(client, "aio") and hasattr(client.aio, "aclose"):
+                await client.aio.aclose()
+        except Exception:
+            pass
+        try:
+            if hasattr(client, "close"):
+                client.close()
+        except Exception:
+            pass
 
     def _build_system_instruction(self, context: str | None) -> str:
         base = (
@@ -121,13 +159,15 @@ class GeminiService:
         contents: list[types.Content],
         config: types.GenerateContentConfig,
         model: str | None = None,
+        api_key: str | None = None,
     ):
         """
         Automatic Key Failover (Rotation Wrapper):
         Tries primary GEMINI_ORCHESTRATOR_KEY first; on 429 quota exhaustion or 403 authorization
-        failures, seamlessly rotates to backup worker / orchestrator keys.
+        failures, seamlessly rotates to backup worker / orchestrator keys unless a per-request
+        BYOK key was supplied.
         """
-        candidate_clients = self.active_clients
+        candidate_clients, temp_client = self._resolve_clients(api_key)
 
         if not candidate_clients:
             raise HTTPException(
@@ -142,38 +182,41 @@ class GeminiService:
                 models_to_try.append(fallback)
 
         last_error = None
-        for current_model in models_to_try:
-            for i, client in enumerate(candidate_clients):
-                retries = 2 if current_model == target_model else 1
-                for attempt in range(retries):
-                    try:
-                        response = await client.aio.models.generate_content(
-                            model=current_model,
-                            contents=contents,
-                            config=config,
-                        )
-                        return response
-                    except errors.APIError as exc:
-                        last_error = exc
-                        logger.warning(
-                            "Model %s with Key #%d attempt %d failed (code=%s). Attempting failover...",
-                            current_model,
-                            i + 1,
-                            attempt + 1,
-                            exc.code,
-                        )
-                        if exc.code in (429, 503) and attempt + 1 < retries:
-                            await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
-                            continue
-                        if i + 1 < len(candidate_clients) and exc.code in (429, 401, 403, 503):
+        try:
+            for current_model in models_to_try:
+                for i, client in enumerate(candidate_clients):
+                    retries = 2 if current_model == target_model else 1
+                    for attempt in range(retries):
+                        try:
+                            response = await client.aio.models.generate_content(
+                                model=current_model,
+                                contents=contents,
+                                config=config,
+                            )
+                            return response
+                        except errors.APIError as exc:
+                            last_error = exc
+                            logger.warning(
+                                "Model %s with Key #%d attempt %d failed (code=%s). Attempting failover...",
+                                current_model,
+                                i + 1,
+                                attempt + 1,
+                                exc.code,
+                            )
+                            if exc.code in (429, 503) and attempt + 1 < retries:
+                                await asyncio.sleep(min(0.25 * (2**attempt), 1.0))
+                                continue
+                            if i + 1 < len(candidate_clients) and exc.code in (429, 401, 403, 503):
+                                break
                             break
-                        break
-                    except (httpx.TransportError, TimeoutError, OSError) as exc:
-                        last_error = exc
-                        logger.warning("Key #%d network error (%s). Trying failover...", i + 1, type(exc).__name__)
-                        if i + 1 < len(candidate_clients):
+                        except (httpx.TransportError, TimeoutError, OSError) as exc:
+                            last_error = exc
+                            logger.warning("Key #%d network error (%s). Trying failover...", i + 1, type(exc).__name__)
+                            if i + 1 < len(candidate_clients):
+                                break
                             break
-                        break
+        finally:
+            await self._close_temp_client(temp_client)
 
         if last_error:
             if isinstance(last_error, errors.APIError):
@@ -216,6 +259,7 @@ class GeminiService:
         context: str | None = None,
         model: str | None = None,
         cached_content: str | None = None,
+        api_key: str | None = None,
     ) -> str:
         contents = [
             types.Content(
@@ -234,7 +278,7 @@ class GeminiService:
 
         config = types.GenerateContentConfig(**config_kwargs)
 
-        response = await self.generate_with_failover(contents, config, model=model)
+        response = await self.generate_with_failover(contents, config, model=model, api_key=api_key)
         if not response.text or not response.text.strip():
             raise HTTPException(
                 status_code=502,
@@ -266,8 +310,9 @@ class GeminiService:
         context: str | None = None,
         model: str | None = None,
         cached_content: str | None = None,
+        api_key: str | None = None,
     ) -> AsyncIterator[str]:
-        candidate_clients = self.active_clients
+        candidate_clients, temp_client = self._resolve_clients(api_key)
 
         if not candidate_clients:
             raise HTTPException(
@@ -296,53 +341,64 @@ class GeminiService:
         # Attempt stream with failover across clients
         streamed_any = False
         captured_meta = None
-        for i, client in enumerate(candidate_clients):
-            try:
-                response_stream = await client.aio.models.generate_content_stream(
-                    model=target_model,
-                    contents=contents,
-                    config=config,
-                )
-                async for chunk in response_stream:
-                    chunk_meta = getattr(chunk, "usage_metadata", None)
-                    if chunk_meta:
-                        captured_meta = chunk_meta
-                    if chunk.text:
-                        streamed_any = True
-                        yield chunk.text
+        try:
+            for i, client in enumerate(candidate_clients):
+                try:
+                    response_stream = await client.aio.models.generate_content_stream(
+                        model=target_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    async for chunk in response_stream:
+                        chunk_meta = getattr(chunk, "usage_metadata", None)
+                        if chunk_meta:
+                            captured_meta = chunk_meta
+                        if chunk.text:
+                            streamed_any = True
+                            yield chunk.text
 
-                if captured_meta:
-                    self.last_usage = {
-                        "prompt_tokens": getattr(captured_meta, "prompt_token_count", 0) or 0,
-                        "completion_tokens": getattr(captured_meta, "candidates_token_count", 0) or 0,
-                        "total_tokens": getattr(captured_meta, "total_token_count", 0) or 0,
-                        "cached_tokens": getattr(captured_meta, "cached_content_token_count", 0) or 0,
-                    }
-                else:
-                    prompt_chars = sum(len(m.get("content", "")) for m in messages) + (len(context or "") if context else 0)
-                    self.last_usage = {
-                        "prompt_tokens": max(prompt_chars // 4, 1),
-                        "completion_tokens": max(len(messages[-1]["content"]) // 4, 1),
-                        "total_tokens": max(prompt_chars // 4, 1) + max(len(messages[-1]["content"]) // 4, 1),
-                        "cached_tokens": 0,
-                    }
-                return
-            except Exception as exc:
-                logger.warning("Streaming with key #%d failed (%s)", i + 1, exc)
-                if streamed_any:
-                    # If tokens were already sent to client, don't restart full text stream
+                    if captured_meta:
+                        self.last_usage = {
+                            "prompt_tokens": getattr(captured_meta, "prompt_token_count", 0) or 0,
+                            "completion_tokens": getattr(captured_meta, "candidates_token_count", 0) or 0,
+                            "total_tokens": getattr(captured_meta, "total_token_count", 0) or 0,
+                            "cached_tokens": getattr(captured_meta, "cached_content_token_count", 0) or 0,
+                        }
+                    else:
+                        prompt_chars = sum(len(m.get("content", "")) for m in messages) + (len(context or "") if context else 0)
+                        self.last_usage = {
+                            "prompt_tokens": max(prompt_chars // 4, 1),
+                            "completion_tokens": max(len(messages[-1]["content"]) // 4, 1),
+                            "total_tokens": max(prompt_chars // 4, 1) + max(len(messages[-1]["content"]) // 4, 1),
+                            "cached_tokens": 0,
+                        }
                     return
-                continue
+                except Exception as exc:
+                    logger.warning("Streaming with key #%d failed (%s)", i + 1, exc)
+                    if streamed_any:
+                        # If tokens were already sent to client, don't restart full text stream
+                        return
+                    continue
+        finally:
+            await self._close_temp_client(temp_client)
 
         # If streaming attempts failed before any token emitted, fall back to complete generation
-        fallback = await self.reply(messages, context=context, model=target_model, cached_content=cached_content)
+        fallback = await self.reply(
+            messages,
+            context=context,
+            model=target_model,
+            cached_content=cached_content,
+            api_key=api_key,
+        )
         yield fallback
 
-    async def optimize_prompt(self, user_prompt: str) -> str:
+    async def optimize_prompt(self, user_prompt: str, api_key: str | None = None) -> str:
         """Uses LLM to transform a raw user query into a structured, unambiguous prompt."""
-        client = self.active_clients[0] if self.active_clients else None
+        candidates, temp_client = self._resolve_clients(api_key)
+        client = candidates[0] if candidates else None
         clean_fallback = f"Provide a detailed, step-by-step technical explanation and practical code examples for: {user_prompt}"
         if not client:
+            await self._close_temp_client(temp_client)
             return clean_fallback
         try:
             req = (
@@ -361,12 +417,16 @@ class GeminiService:
         except Exception as e:
             logger.warning("Prompt optimization failed (%s)", e)
             return clean_fallback
+        finally:
+            await self._close_temp_client(temp_client)
 
-    async def generate_title(self, prompt: str, reply: str) -> str:
+    async def generate_title(self, prompt: str, reply: str, api_key: str | None = None) -> str:
         """Uses LLM to summarize conversation intent into a concise 3-5 word title."""
-        client = self.active_clients[0] if self.active_clients else None
+        candidates, temp_client = self._resolve_clients(api_key)
+        client = candidates[0] if candidates else None
         clean_fallback = " ".join(prompt.split())[:35]
         if not client:
+            await self._close_temp_client(temp_client)
             return clean_fallback
         try:
             req = (
@@ -384,18 +444,25 @@ class GeminiService:
         except Exception as e:
             logger.warning("Auto-title generation failed (%s), using heuristic", e)
             return clean_fallback
+        finally:
+            await self._close_temp_client(temp_client)
 
     async def generate_followup_suggestions(
-        self, messages: list[dict[str, str]], last_reply: str
+        self,
+        messages: list[dict[str, str]],
+        last_reply: str,
+        api_key: str | None = None,
     ) -> list[str]:
         """Generates 3 concise, highly relevant follow-up questions for dynamic interactive prompting."""
-        client = self.active_clients[0] if self.active_clients else None
+        candidates, temp_client = self._resolve_clients(api_key)
+        client = candidates[0] if candidates else None
         fallback_suggestions = [
             "Can you provide a practical code example?",
             "What are the main advantages and trade-offs?",
             "How can this be optimized for performance?",
         ]
         if not client:
+            await self._close_temp_client(temp_client)
             return fallback_suggestions
         try:
             last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
@@ -418,9 +485,13 @@ class GeminiService:
                     return [q.strip() for q in parsed[:3] if q.strip()]
         except Exception as e:
             logger.warning("Follow-up suggestion generation failed (%s)", e)
+        finally:
+            await self._close_temp_client(temp_client)
         return fallback_suggestions
 
-    async def compact_history(self, messages_to_compress: list[dict[str, str]]) -> str:
+    async def compact_history(
+        self, messages_to_compress: list[dict[str, str]], api_key: str | None = None
+    ) -> str:
         """
         Context Window Compactor:
         Summarizes intermediate conversational turns into a dense, high-signal briefing.
@@ -439,10 +510,10 @@ class GeminiService:
         )
         try:
             res = await self.generate_with_failover(
-                contents=prompt,
+                contents=[types.Content(role="user", parts=[types.Part(text=prompt)])],
+                config=types.GenerateContentConfig(max_output_tokens=350, temperature=0.2),
                 model=self.model,
-                temperature=0.2,
-                max_output_tokens=350,
+                api_key=api_key,
             )
             return res.text.strip()
         except Exception as exc:
