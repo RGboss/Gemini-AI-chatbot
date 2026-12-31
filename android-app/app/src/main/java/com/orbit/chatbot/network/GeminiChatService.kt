@@ -15,6 +15,10 @@ import java.util.concurrent.TimeUnit
 
 class GeminiChatService {
 
+    companion object {
+        const val HEADER_GEMINI_API_KEY = "X-Gemini-Api-Key"
+    }
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -22,9 +26,9 @@ class GeminiChatService {
         .build()
 
     private val systemInstruction = """
-        You are Orbit, an elite enterprise AI workspace copilot and engineering assistant.
-        You provide fast, highly accurate, structured technical and business insights.
-        Use clean Markdown with bold headings, bullet points, and syntax-highlighted code blocks.
+        You are Orbit, a friendly and helpful everyday AI assistant.
+        Give clear, warm, practical answers for everyday tasks like writing messages, planning, explaining ideas, and brainstorming.
+        Use clean Markdown with bold headings and bullet points when helpful.
     """.trimIndent()
 
     /**
@@ -37,7 +41,7 @@ class GeminiChatService {
     ): Flow<String> = flow {
         val keys = candidateKeys.filter { it.isNotBlank() }
         if (keys.isEmpty()) {
-            emit("Error: No Gemini API keys configured. Please configure your key in Settings.")
+            emit("Cloud AI isn't reachable right now. Please check your connection or add your own Gemini API key in Settings.")
             return@flow
         }
 
@@ -92,6 +96,46 @@ class GeminiChatService {
                 }
             }
             emit("Unable to reach Gemini API after trying ${keys.size} keys: ${lastError?.message ?: "Unknown error"}")
+        }
+    }
+
+    /**
+     * Sends a chat request to the Orbit backend gateway. When a user-supplied Gemini key is
+     * configured (BYOK), it is attached as the X-Gemini-Api-Key header so the backend can use it.
+     * When the key is empty, the header is omitted and the backend falls back to Cloud AI.
+     */
+    fun sendBackendMessage(
+        prompt: String,
+        gatewayUrl: String,
+        myGeminiApiKey: String,
+        model: String = "gemini-3.5-flash"
+    ): String {
+        val baseUrl = gatewayUrl.trim().trimEnd('/')
+        if (baseUrl.isEmpty()) throw IOException("Backend gateway URL is not configured")
+
+        val payload = JSONObject().apply {
+            put("message", prompt)
+            put("model", model)
+        }
+
+        val requestBuilder = Request.Builder()
+            .url("$baseUrl/api/chat")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+
+        val normalizedKey = myGeminiApiKey.trim()
+        if (normalizedKey.isNotEmpty()) {
+            requestBuilder.addHeader(HEADER_GEMINI_API_KEY, normalizedKey)
+        }
+
+        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+            val body = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                throw IOException("Backend API Error HTTP ${response.code}: $body")
+            }
+            val json = JSONObject(body)
+            val reply = json.optString("reply", "")
+            if (reply.isNotEmpty()) return reply
+            return json.optString("text", "No response content received.")
         }
     }
 

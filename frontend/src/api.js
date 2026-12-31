@@ -5,12 +5,46 @@ export class ApiError extends Error {
   }
 }
 
+const AI_PROVIDER_STORAGE_KEY = 'orbit_ai_provider';
+const GEMINI_API_KEY_STORAGE_KEY = 'orbit_gemini_api_key';
+
+export function getAiSettings() {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { provider: 'default', apiKey: '' };
+  }
+  try {
+    const provider = window.localStorage.getItem(AI_PROVIDER_STORAGE_KEY) === 'byok' ? 'byok' : 'default';
+    const apiKey = window.localStorage.getItem(GEMINI_API_KEY_STORAGE_KEY) || '';
+    return { provider, apiKey };
+  } catch {
+    return { provider: 'default', apiKey: '' };
+  }
+}
+
+export function saveAiSettings({ provider, apiKey }) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(AI_PROVIDER_STORAGE_KEY, provider === 'byok' ? 'byok' : 'default');
+    window.localStorage.setItem(GEMINI_API_KEY_STORAGE_KEY, (apiKey || '').trim());
+  } catch {
+    // Ignore storage failures (private mode / quota exceeded)
+  }
+}
+
+export function byokHeaders() {
+  const { provider, apiKey } = getAiSettings();
+  if (provider === 'byok' && apiKey) {
+    return { 'X-Gemini-Api-Key': apiKey };
+  }
+  return {};
+}
+
 export async function api(path, options = {}) {
   let response;
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
   const headers = isFormData
-    ? { ...options.headers }
-    : { 'Content-Type': 'application/json', ...options.headers };
+    ? { ...byokHeaders(), ...options.headers }
+    : { 'Content-Type': 'application/json', ...byokHeaders(), ...options.headers };
 
   try {
     response = await fetch(`/api${path}`, {

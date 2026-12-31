@@ -1,34 +1,46 @@
 package com.orbit.chatbot
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import com.orbit.chatbot.ui.screens.AuthScreen
 import com.orbit.chatbot.ui.screens.ChatScreen
 import com.orbit.chatbot.ui.screens.SettingsScreen
-import com.orbit.chatbot.ui.screens.WebPortalScreen
-import com.orbit.chatbot.ui.screens.WorkerNodeScreen
 
 enum class AppTab(val title: String, val icon: ImageVector) {
     CHAT("Chat", Icons.Default.AutoAwesome),
-    PORTAL("Portal", Icons.Default.Language),
-    NODE("Worker", Icons.Default.Hub),
     SETTINGS("Settings", Icons.Default.Settings)
 }
 
 @Composable
-fun OrbitApp(
-    viewModel: ChatViewModel
-) {
+fun OrbitApp(viewModel: ChatViewModel) {
+    val authReady by viewModel.authReady.collectAsState()
+    val isSignedIn by viewModel.isSignedIn.collectAsState()
+
+    when {
+        !authReady -> Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(color = Color(0xFF00D2FF))
+        }
+        !isSignedIn -> AuthScreen(viewModel = viewModel)
+        else -> MainTabs(viewModel = viewModel)
+    }
+}
+
+@Composable
+private fun MainTabs(viewModel: ChatViewModel) {
     var selectedTab by remember { mutableStateOf(AppTab.CHAT) }
 
     Scaffold(
@@ -61,14 +73,8 @@ fun OrbitApp(
                 viewModel = viewModel,
                 modifier = Modifier.padding(innerPadding)
             )
-            AppTab.PORTAL -> WebPortalScreen(
-                modifier = Modifier.padding(innerPadding)
-            )
-            AppTab.NODE -> WorkerNodeScreen(
-                viewModel = viewModel,
-                modifier = Modifier.padding(innerPadding)
-            )
             AppTab.SETTINGS -> SettingsScreen(
+                viewModel = viewModel,
                 modifier = Modifier.padding(innerPadding)
             )
         }

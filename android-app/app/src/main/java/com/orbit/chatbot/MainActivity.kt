@@ -9,22 +9,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import com.orbit.chatbot.network.EmbeddedHttpServer
 import com.orbit.chatbot.ui.theme.OrbitTheme
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ChatViewModel by viewModels()
-    private var embeddedServer: EmbeddedHttpServer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        // Start embedded HTTP server (serving frontend SPA assets + API locally)
-        embeddedServer = EmbeddedHttpServer(this, port = 8080).apply {
-            start()
-        }
 
         setContent {
             OrbitTheme {
@@ -36,10 +29,5 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        embeddedServer?.stop()
     }
 }
